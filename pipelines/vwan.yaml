@@ -1,0 +1,209 @@
+# tf_vwan_pipeline.yaml
+
+#####################################################################################################################################################
+#
+# Azure DevOps Pipeline for Terraform VWAN Management
+#
+# Purpose:
+# This pipeline automates the deployment and management of Azure Virtual WAN (VWAN) resources using Terraform.
+# It follows a standard, safety-oriented workflow where infrastructure changes are first planned for review,
+# then manually approved before being applied.
+#
+# Key Features:
+#
+# 1.  **Multi-Stage Workflow (Plan -> Apply):**
+#     - **Plan Stage:** Generates a Terraform plan to provide a preview of all proposed infrastructure changes. The generated
+#       plan file is archived to Azure Blob Storage for use in the apply stage. This stage does not require approval.
+#     - **Apply/Destroy Stage:** Executes 'apply' or 'destroy' commands. This stage is protected by a manual approval gate
+#       to prevent accidental or unauthorized modifications to the network infrastructure.
+#
+# 2.  **Parameter-Driven Execution:**
+#     - `service`: Specifies the target service, which is 'vwan'. This parameter drives the backend state file configuration
+#       and variable file selection, making the pipeline adaptable if more services are added in the future.
+#     - `terraformCommand`: Defines the Terraform action to execute ('plan' or 'apply').
+#
+# 3.  **Manual Approval Gate:**
+#     - Before running the 'apply' command, the pipeline pauses and requires manual approval. This is enforced by using a
+#       'deployment' job targeting a pre-defined Azure DevOps Environment ("Production").
+#
+# 4.  **Centralized State and Artifact Management:**
+#     - Terraform state (`.tfstate`) is stored remotely and securely in an Azure Storage Account.
+#     - Key artifacts, including the execution plan (`.tfplan`) and output files (`.json`), are also managed in blob storage
+#       to ensure consistency and traceability between pipeline runs and stages.
+#
+# How to Use:
+# 1.  Run the pipeline manually from the Azure DevOps UI.
+# 2.  Select the desired `terraformCommand` ('plan' or 'apply'). The `service` parameter defaults to 'vwan'.
+# 3.  To preview changes, choose 'plan' and review the output in the 'Plan' stage logs.
+# 4.  To apply changes, choose 'apply'. After the 'Plan' stage completes, navigate to the 'Environments' tab in
+#     Azure DevOps to approve or reject the deployment.
+#
+#####################################################################################################################################################
+
+# The pipeline must be triggered manually.
+trigger: none
+
+# Specifies the Microsoft-hosted agent to run the jobs.
+pool:
+  vmImage: ubuntu-latest
+
+# Global variables used across all stages and jobs.
+variables:
+  terraformVersion: "1.12.1"
+  service: ${{ parameters.service }}
+  storageAccountName: "sttfstorageexample001"
+  containerName: "customers"
+  workingDirectory: "$(System.DefaultWorkingDirectory)/terraform/vwan"
+
+# Runtime parameters that users can select when running the pipeline.
+parameters:
+  # Parameter to select the target service. Currently only 'vwan' is supported.
+  # This is used to dynamically define paths for state and variable files.
+  - name: service
+    type: string
+    default: "vwan"
+    values:
+      - "vwan"
+  # Parameter to define the Terraform command to execute.
+  - name: terraformCommand
+    type: string
+    default: "plan"
+    values:
+      - "plan"
+      - "apply"
+#      - "destroy" # Destroy is currently commented out as a safety measure.
+
+stages:
+  # This stage generates a Terraform plan. It runs for 'plan', 'apply', and 'destroy' commands.
+  - stage: Plan
+    condition: or(eq('${{ parameters.terraformCommand }}', 'plan'), eq('${{ parameters.terraformCommand }}', 'apply'), eq('${{ parameters.terraformCommand }}', 'destroy'))
+    jobs:
+      - job: TerraformTasks
+        steps:
+          - checkout: self
+          - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+            displayName: "Install Terraform"
+            inputs:
+              terraformVersion: "$(terraformVersion)"
+
+          # Initialize Terraform with the backend configuration dynamically set by the 'service' parameter.
+          - task: TerraformTaskV4@4
+            displayName: "Initialize Terraform"
+            inputs:
+              provider: "azurerm"
+              command: "init"
+              commandOptions: "-upgrade -input=false -var-file=environments/$(service).tfvars"
+              workingDirectory: "$(workingDirectory)"
+              backendServiceArm: "MGNT_ServiceConnection_001"
+              backendAzureRmResourceGroupName: "rg_tf_md_storage"
+              backendAzureRmStorageAccountName: "$(storageAccountName)"
+              backendAzureRmContainerName: $(containerName)
+              backendAzureRmKey: "customer/$(service)/tf_state/$(service).tfstate"
+
+          # Download existing plan and output files from blob storage. This prevents Terraform from detecting
+          # false changes in locally generated files.
+          - template: pipelines/templates/vwan/download-blobs.yaml
+            parameters:
+              azureSubscription: "MGNT_ServiceConnection_001"
+              service: $(service)
+              workingDirectory: $(workingDirectory)
+              storageAccountName: $(storageAccountName)
+              containerName: $(containerName)
+
+          # Create a Terraform plan and save it to a file named after the service.
+          - task: TerraformTaskV4@4
+            displayName: "Create Plan File"
+            inputs:
+              provider: "azurerm"
+              command: "plan"
+              commandOptions: "-input=false -var-file=environments/$(service).tfvars -out=$(workingDirectory)/$(service).tfplan"
+              workingDirectory: "$(workingDirectory)"
+              environmentServiceNameAzureRM: "Customer_ServiceConnection_001"
+
+          # Detect if the plan file has been modified or if the service is being destroyed.    
+          - template: pipelines/templates/general/detect-destruction.yaml
+            parameters:
+              workingDirectory: $(workingDirectory)
+              service: $(service)
+
+          # Upload the generated plan file to blob storage for use in the apply stage.
+          - template: pipelines/templates/vwan/upload-plan.yaml
+            parameters:
+              azureSubscription: "MGNT_ServiceConnection_001"
+              service: $(service)
+              workingDirectory: $(workingDirectory)
+              storageAccountName: $(storageAccountName)
+              containerName: $(containerName)
+
+  # This stage handles actions requiring manual approval ('apply', 'destroy').
+  - stage: Apply_Destroy_Redeploy
+    condition: "and(or(eq(variables['terraformCommand'], 'apply'), eq(variables['terraformCommand'], 'destroy')), eq(dependencies.Plan.outputs['TerraformTasks.detectDestruction.requiresApproval'], 'true'))"
+    jobs:
+      # Using a 'deployment' job triggers the manual approval process associated with the specified environment.
+      - deployment: TerraformDeployment
+        displayName: "Terraform Deployment Job with Approval"
+        environment: "Production" # This environment must be configured with an approval check in Azure DevOps.
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+                  displayName: "Install Terraform"
+                  inputs:
+                    terraformVersion: "$(terraformVersion)"
+
+                # Stages run independently, so Terraform must be initialized again.
+                - task: TerraformTaskV4@4
+                  displayName: "Initialize Terraform"
+                  inputs:
+                    provider: "azurerm"
+                    command: "init"
+                    commandOptions: "-upgrade -input=false -var-file=environments/$(service).tfvars"
+                    workingDirectory: "$(workingDirectory)"
+                    backendServiceArm: "MGNT_ServiceConnection_001"
+                    backendAzureRmResourceGroupName: "rg_tf_md_storage"
+                    backendAzureRmStorageAccountName: "$(storageAccountName)"
+                    backendAzureRmContainerName: $(containerName)
+                    backendAzureRmKey: "customer/$(service)/tf_state/$(service).tfstate"
+
+                # Download the plan and other artifacts to ensure this stage uses the correct files.
+                - template: pipelines/templates/vwan/download-blobs.yaml
+                  parameters:
+                    azureSubscription: "MGNT_ServiceConnection_001"
+                    service: $(service)
+                    workingDirectory: $(workingDirectory)
+                    storageAccountName: $(storageAccountName)
+                    containerName: $(containerName)
+
+                # Apply the pre-generated plan file. This step only runs if 'apply' was selected.
+                - task: TerraformTaskV4@4
+                  displayName: "APPLY"
+                  condition: eq('${{ parameters.terraformCommand }}', 'apply')
+                  inputs:
+                    provider: "azurerm"
+                    command: "apply"
+                    planOrStateFilePath: "$(workingDirectory)/$(service).tfplan" # Ensures only the approved plan is applied.
+                    commandOptions: "-input=false -var-file=environments/$(service).tfvars"
+                    workingDirectory: "$(workingDirectory)"
+                    environmentServiceNameAzureRM: "Customer_ServiceConnection_001"
+
+                # After a successful apply, upload the resulting output file to blob storage.
+                - template: pipelines/templates/vwan/upload-output.yaml
+                  parameters:
+                    azureSubscription: "MGNT_ServiceConnection_001"
+                    service: $(service)
+                    workingDirectory: $(workingDirectory)
+                    storageAccountName: $(storageAccountName)
+                    containerName: $(containerName)
+
+                # Execute the destroy command. This step only runs if 'destroy' was selected.
+                - task: TerraformTaskV4@4
+                  displayName: "DESTROY"
+                  condition: eq('${{ parameters.terraformCommand }}', 'destroy')
+                  inputs:
+                    provider: "azurerm"
+                    command: "destroy"
+                    commandOptions: "-input=false -var-file=environments/$(service).tfvars"
+                    workingDirectory: "$(workingDirectory)"
+                    environmentServiceNameAzureRM: "Customer_ServiceConnection_001"

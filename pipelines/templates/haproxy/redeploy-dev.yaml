@@ -1,0 +1,46 @@
+parameters:
+  azureSubscription: ""
+  workingDirectory: ""
+  region: ""
+
+steps:
+  - task: AzureCLI@2
+    displayName: "Redeploy HAProxy DEV VMs Sequentially from tfvars"
+    condition: eq('${{ parameters.terraformCommand }}', 'redeploy_dev')
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: "pscore"
+      scriptLocation: "inlineScript"
+      inlineScript: |
+                      Write-Host "Initiating Redeploy of VMs using remote state..."
+                      $terraformDir = "$(workingDirectory)"
+                      Set-Location -Path $terraformDir
+
+                      # List all linux VM resources from state and filter for specific DEV VM names.
+                      $vmNames = terraform state list | Where-Object { 
+                        $_ -match "azurerm_linux_virtual_machine" -and $_ -match "vm-eu-west-001|vm-eu-west-002|vm-us-east-001|vm-us-east-002" 
+                      }
+                      Write-Host "Selected VMs for redeployment: $($vmNames -join ', ')"
+
+                      if ($vmNames.Count -eq 0) {
+                        Write-Host "Error: No matching Linux VMs found in the remote Terraform state."
+                        exit 1
+                      }
+
+                      # Loop through each selected VM and recreate it using `terraform apply -replace`.
+                      foreach ($vm in $vmNames) {
+                        Write-Host "Redeploying VM: $vm"
+                        $region = "$(region)"
+                        $tfvarsFilePath = "$(workingDirectory)/environments/$region.tfvars"
+                        Write-Host "Using tfvars file: $tfvarsFilePath"
+                        
+                        terraform apply -auto-approve -replace="$vm" -var-file="$tfvarsFilePath"
+
+                        if ($LASTEXITCODE -ne 0) {
+                          Write-Host "Error: Terraform apply failed for VM: $vm"
+                          exit 1
+                        }
+                        start-sleep 60 # Wait for 60 seconds before redeploying the next VM for stability.
+                      }
+                      Write-Host "Selected Linux VMs redeployed successfully!"
+                      

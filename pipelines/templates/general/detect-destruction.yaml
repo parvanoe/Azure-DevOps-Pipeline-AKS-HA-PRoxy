@@ -1,0 +1,23 @@
+# pipelines/templates/general/detect-destruction.yaml
+parameters:
+  workingDirectory: ""
+  service: ""
+
+steps:
+  - script: |
+      terraform show -json $(workingDirectory)/$(service).tfplan > $(workingDirectory)/$(service).tfplan.json
+    displayName: "Generate Plan JSON Output"
+    workingDirectory: ${{ parameters.workingDirectory }}
+
+  - script: |
+      echo "Scanning plan for destructive changes..."
+      if grep -q '"delete"' $(workingDirectory)/$(service).tfplan.json || grep -q '"replace"' $(workingDirectory)/$(service).tfplan.json; then
+        echo "Destructive changes detected."
+        echo "##vso[task.setvariable variable=requiresApproval;isOutput=true]true"
+      else
+        echo "No destructive changes."
+        echo "##vso[task.setvariable variable=requiresApproval;isOutput=true]false"
+      fi
+    name: detectDestruction
+    displayName: "Detect Destructive Changes in Plan"
+    workingDirectory: ${{ parameters.workingDirectory }}

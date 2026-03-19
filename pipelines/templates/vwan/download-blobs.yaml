@@ -1,0 +1,36 @@
+parameters:
+  azureSubscription: ""
+  service: ""
+  workingDirectory: ""
+  storageAccountName: ""
+  containerName: ""
+
+steps:
+  - task: AzureCLI@2
+    displayName: "Upload Plan File to Blob Storage"
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+                STORAGE_ACCOUNT_NAME="$(storageAccountName)"
+                CONTAINER_NAME="$(containerName)"
+                PLAN_FILE_PATH="$(workingDirectory)/$(service).tfplan"
+                PLAN_BLOB_NAME="customer/$(service)/tf_plan/$(service).tfplan"
+
+                # Helper upload function
+                upload_blob () {
+                  local FILE_PATH=$1
+                  local BLOB_NAME=$2
+                  if [ -f $FILE_PATH ]; then
+                    echo "Uploading $FILE_PATH to blob storage as $BLOB_NAME..."
+                    az storage blob upload --account-name $STORAGE_ACCOUNT_NAME --container-name $CONTAINER_NAME --file $FILE_PATH --name $BLOB_NAME --auth-mode login --overwrite
+                    echo "$FILE_PATH uploaded successfully as $BLOB_NAME."
+                  else
+                    echo "ERROR: File not found: $FILE_PATH"
+                    exit 1
+                  fi
+                }
+
+                upload_blob "$PLAN_FILE_PATH" "$PLAN_BLOB_NAME"
+                

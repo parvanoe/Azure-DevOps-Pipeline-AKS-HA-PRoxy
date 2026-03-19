@@ -1,0 +1,41 @@
+parameters:
+  azureSubscription: ""
+  service: ""
+  workingDirectory: ""
+  storageAccountName: ""
+  containerName: ""
+
+steps:
+  - task: AzureCLI@2
+    displayName: "Upload Output to Blob"
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+                      STORAGE_ACCOUNT_NAME="$(storageAccountName)"
+                      CONTAINER_NAME="$(containerName)"
+                      KUBECONFIG_BLOB_NAME="customer/aks/tf_output/$(cluster)_kubeconfig"
+                      KUBECONFIG_FILE_PATH="$(workingDirectory)/$(cluster)_kubeconfig"
+                      OUTPUT_BLOB_NAME="customer/aks/tf_output/$(cluster).json"
+                      OUTPUT_FILE_PATH="$(workingDirectory)/$(cluster).json"
+
+                      # Helper upload function
+                      upload_blob () {
+                        local FILE_PATH=$1
+                        local BLOB_NAME=$2
+                        if [ -f $FILE_PATH ]; then
+                          echo "Uploading $FILE_PATH to blob storage as $BLOB_NAME..."
+                          az storage blob upload --account-name $STORAGE_ACCOUNT_NAME --container-name $CONTAINER_NAME --file $FILE_PATH --name $BLOB_NAME --auth-mode login --overwrite
+                          echo "$FILE_PATH uploaded successfully as $BLOB_NAME."
+                        else
+                          echo "ERROR: File not found: $FILE_PATH"
+                          exit 1
+                        fi
+                      }
+
+                      # Upload kubeconfig
+                      upload_blob "$KUBECONFIG_FILE_PATH" "$KUBECONFIG_BLOB_NAME"
+                      # Upload Terraform Outputs JSON
+                      upload_blob "$OUTPUT_FILE_PATH" "$OUTPUT_BLOB_NAME"
+                      

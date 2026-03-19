@@ -1,0 +1,32 @@
+---
+- name: Configure HAProxy
+  hosts: haproxy_servers
+  become: true
+  vars:
+    haproxy_config_src: files/haproxy.cfg
+
+  tasks:
+    - name: Backup current HAProxy config
+      copy:
+        src: /etc/haproxy/haproxy.cfg
+        dest: /etc/haproxy/haproxy.cfg.bak
+        remote_src: yes
+        backup: yes
+
+    - name: Deploy HAProxy configuration file
+      copy:
+        src: "{{ haproxy_config_src }}"
+        dest: /etc/haproxy/haproxy.cfg
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Validate HAProxy config
+      command: haproxy -c -f /etc/haproxy/haproxy.cfg
+      register: haproxy_check
+      failed_when: "'Configuration file is valid' not in haproxy_check.stdout"
+
+    - name: Reload HAProxy
+      service:
+        name: haproxy
+        state: reloaded

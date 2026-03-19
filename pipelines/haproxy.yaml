@@ -1,0 +1,243 @@
+# tf_haproxy_pipeline.yaml
+
+#####################################################################################################################################################
+#
+# Azure DevOps Pipeline for Terraform HAProxy VM Management
+#
+# Purpose:
+# This pipeline automates the deployment and management of HAProxy virtual machines in Azure using Terraform.
+# It is designed to be run manually, allowing operators to select a target region and the specific Terraform action.
+#
+# Key Features:
+#
+# 1.  **Multi-Stage Workflow (Plan -> Apply/Redeploy):**
+#     - **Plan Stage:** Generates a Terraform plan to preview infrastructure changes. The resulting `.tfplan` file is archived
+#       to Azure Blob Storage for consistency and use in the apply stage.
+#     - **Apply/Destroy/Redeploy Stage:** Executes actions that modify infrastructure. This stage is protected by a manual
+#       approval gate to ensure all changes are authorized.
+#
+# 2.  **Parameter-Driven Execution:**
+#     - `region`: Specifies the target Azure region ('dew' or 'useast'). This determines which backend state file (`.tfstate`)
+#       and variable file (`.tfvars`) are used.
+#     - `terraformCommand`: Defines the action to execute, including 'plan', 'apply', and specialized 'redeploy' options.
+#
+# 3.  **Manual Approval Gate:**
+#     - Before running 'apply' or 'redeploy', the pipeline pauses for manual approval. This is enforced by a 'deployment'
+#       job targeting a pre-configured Azure DevOps Environment named "Production".
+#
+# 4.  **Targeted VM Redeployment:**
+#     - The 'redeploy_dev' and 'redeploy_prod' commands provide a way to update specific virtual machines without redeploying
+#       the entire infrastructure. The pipeline identifies target VMs in the Terraform state and recreates them one by one
+#       using the `terraform apply -replace` command. This is useful for applying updates like new `custom_data` scripts.
+#
+# How to Use:
+# 1.  Run the pipeline manually from the Azure DevOps UI.
+# 2.  Select the target `region`.
+# 3.  Select the `terraformCommand`.
+#     - 'plan': To preview changes.
+#     - 'apply': To apply the planned changes after approval.
+#     - 'redeploy_dev'/'redeploy_prod': To perform a rolling update of specific VMs after approval.
+# 4.  Review the plan output in the 'Plan' stage logs.
+# 5.  If running a command that modifies resources, approve the deployment in the 'Environments' tab in Azure DevOps.
+#
+#####################################################################################################################################################
+
+# The pipeline must be triggered manually.
+trigger: none
+
+# Specifies the Microsoft-hosted agent to run the jobs.
+pool:
+  vmImage: ubuntu-latest
+
+# Global variables used across all stages and jobs.
+variables:
+  terraformVersion: "1.12.1"
+  region: ${{ parameters.region }}
+  storageAccountName: "sttfstorageexample001"
+  containerName: "customers"
+  workingDirectory: "$(System.DefaultWorkingDirectory)/terraform/haproxy"
+
+# Runtime parameters that users must select when running the pipeline.
+parameters:
+  # Parameter to select the target region. This determines the .tfvars and .tfstate file to be used.
+  - name: region
+    type: string
+    default: "eu-west"
+    values:
+      - "eu-west"
+      - "us-east"
+  # Parameter to define the Terraform command to execute.
+  - name: terraformCommand
+    type: string
+    default: "plan"
+    values:
+      - "plan"
+      - "apply"
+      #      - "destroy"
+      #      - "redeploy"
+      - "redeploy_dev"
+      - "redeploy_prod"
+
+stages:
+  # This stage generates a Terraform plan. It runs for 'plan', 'apply', 'destroy', and 'redeploy' commands.
+  - stage: Plan
+    condition: or(eq('${{ parameters.terraformCommand }}', 'plan'), eq('${{ parameters.terraformCommand }}', 'apply'), eq('${{ parameters.terraformCommand }}', 'destroy'), eq('${{ parameters.terraformCommand }}', 'redeploy_dev'), eq('${{ parameters.terraformCommand }}', 'redeploy_prod'))
+    jobs:
+      - job: TerraformTasks
+        steps:
+          - checkout: self
+          - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+            displayName: "Install Terraform"
+            inputs:
+              terraformVersion: "$(terraformVersion)"
+
+          # Initialize Terraform with the correct backend configuration based on the selected region.
+          - task: TerraformTaskV4@4
+            displayName: "Initialize Terraform"
+            inputs:
+              provider: "azurerm"
+              command: "init"
+              commandOptions: "-upgrade -input=false -var-file=environments/$(region).tfvars"
+              workingDirectory: "$(workingDirectory)"
+              backendServiceArm: "MGNT_ServiceConnection_001"
+              backendAzureRmResourceGroupName: "rg_tf_md_storage"
+              backendAzureRmStorageAccountName: "$(storageAccountName)"
+              backendAzureRmContainerName: $(containerName)
+              backendAzureRmKey: "customer/haproxy/tf_state/$(region).tfstate"
+
+          # Download existing plan, output, and RSA key files from blob storage.
+          # This ensures that Terraform doesn't see local file changes as a reason to modify infrastructure.
+          - template: pipelines/templates/haproxy/download-blobs.yaml
+            parameters:
+              azureSubscription: "MGNT_ServiceConnection_001"
+              service: $(region)
+              workingDirectory: $(workingDirectory)
+              storageAccountName: $(storageAccountName)
+              containerName: $(containerName)
+
+          # Create a Terraform plan and save it to a file.
+          - task: TerraformTaskV4@4
+            displayName: "Create Plan File"
+            inputs:
+              provider: "azurerm"
+              command: "plan"
+              commandOptions: "-input=false -var-file=environments/$(region).tfvars -out=$(workingDirectory)/$(region).tfplan"
+              workingDirectory: "$(workingDirectory)"
+              environmentServiceNameAzureRM: "Customer_ServiceConnection_001"
+
+          # Detect if the plan file has been modified or if the service is being destroyed.
+          - template: pipelines/templates/general/detect-destruction.yaml
+            parameters:
+              workingDirectory: $(workingDirectory)
+              service: $(region)
+
+          # Upload the generated plan file to blob storage for use in the apply stage.
+          - template: pipelines/templates/haproxy/upload-plan.yaml
+            parameters:
+              azureSubscription: "MGNT_ServiceConnection_001"
+              service: $(region)
+              workingDirectory: $(workingDirectory)
+              storageAccountName: $(storageAccountName)
+              containerName: $(containerName)
+
+
+  # This stage handles actions requiring manual approval ('apply', 'destroy', 'redeploy_dev', 'redeploy_prod').
+  - stage: Apply_Destroy_Redeploy
+    condition: "and(or(eq(variables['terraformCommand'], 'apply'), eq(variables['terraformCommand'], 'destroy'), eq(variables['terraformCommand'], 'redeploy_dev'), eq(variables['terraformCommand'], 'redeploy_prod')), eq(dependencies.Plan.outputs['TerraformTasks.detectDestruction.requiresApproval'], 'true'))"
+    jobs:
+      # Using a 'deployment' job triggers the manual approval process associated with the specified environment.
+      - deployment: TerraformDeployment
+        displayName: "Terraform Deployment Job with Approval"
+        environment: "Production" # This environment must be configured with an approval check in Azure DevOps.
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - task: ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@1
+                  displayName: "Install Terraform"
+                  inputs:
+                    terraformVersion: "$(terraformVersion)"
+
+                # Stages run independently, so Terraform must be initialized again.
+                - task: TerraformTaskV4@4
+                  displayName: "Initialize Terraform"
+                  inputs:
+                    provider: "azurerm"
+                    command: "init"
+                    commandOptions: "-upgrade -input=false -var-file=environments/$(region).tfvars"
+                    workingDirectory: "$(workingDirectory)"
+                    backendServiceArm: "MGNT_ServiceConnection_001"
+                    backendAzureRmResourceGroupName: "rg_tf_md_storage"
+                    backendAzureRmStorageAccountName: "$(storageAccountName)"
+                    backendAzureRmContainerName: $(containerName)
+                    backendAzureRmKey: "customer/haproxy/tf_state/$(region).tfstate"
+
+                # Download the plan and other artifacts to ensure this stage uses the correct files.
+                - template: pipelines/templates/haproxy/download-blobs.yaml
+                  parameters:
+                    azureSubscription: "MGNT_ServiceConnection_001"
+                    service: $(region)
+                    workingDirectory: $(workingDirectory)
+                    storageAccountName: $(storageAccountName)
+                    containerName: $(containerName)
+
+                # Apply the pre-generated plan file. This step only runs if 'apply' was selected.
+                - task: TerraformTaskV4@4
+                  displayName: "APPLY"
+                  condition: eq('${{ parameters.terraformCommand }}', 'apply')
+                  inputs:
+                    provider: "azurerm"
+                    command: "apply"
+                    planOrStateFilePath: "$(workingDirectory)/$(region).tfplan" # Ensures only the approved plan is applied.
+                    commandOptions: "-input=false -var-file=environments/$(region).tfvars"
+                    workingDirectory: "$(workingDirectory)"
+                    environmentServiceNameAzureRM: "Customer_ServiceConnection_001"
+
+                # After a successful apply, upload the resulting output and RSA key to blob storage.
+                - template: pipelines/templates/haproxy/upload-output.yaml
+                  parameters:
+                    azureSubscription: "MGNT_ServiceConnection_001"
+                    service: $(region)
+                    workingDirectory: $(workingDirectory)
+                    storageAccountName: $(storageAccountName)
+                    containerName: $(containerName)
+
+                # Execute the destroy command. This step only runs if 'destroy' was selected.
+                - task: TerraformTaskV4@4
+                  displayName: "DESTROY"
+                  condition: eq('${{ parameters.terraformCommand }}', 'destroy')
+                  inputs:
+                    provider: "azurerm"
+                    command: "destroy"
+                    commandOptions: "-input=false -var-file=environments/$(region).tfvars"
+                    workingDirectory: "$(workingDirectory)"
+                    environmentServiceNameAzureRM: "Customer_ServiceConnection_001"
+
+                # Redeploys specific DEV VMs. This allows for a rolling update to apply changes like new startup scripts.
+                - template: pipelines/templates/haproxy/redeploy-dev.yaml
+                  parameters:
+                    azureSubscription: "Customer_ServiceConnection_001"
+                    workingDirectory: $(workingDirectory)
+                    region: $(region)
+
+                # Redeploys specific PROD VMs. This allows for a rolling update to apply changes like new startup scripts.
+                - template: pipelines/templates/haproxy/redeploy-prod.yaml
+                  parameters:
+                    azureSubscription: "Customer_ServiceConnection_001"
+                    workingDirectory: $(workingDirectory)
+                    region: $(region)
+      #Ansible job to configure HAProxy after Terraform deployment.
+      - job: AnsibleDeployment
+        displayName: "Post-Deploy Ansible Configuration"
+        dependsOn: TerraformDeployment
+        pool:
+          name: Default
+          demands:
+            - role = ansible-controller
+        steps:
+          - checkout: self
+          - script: |
+              ansible-playbook -i ansible/haproxy/inventory/hosts ansible/haproxy/main.yaml
+            displayName: "Configure HAProxy with Ansible"
+            

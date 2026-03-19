@@ -1,0 +1,51 @@
+parameters:
+  azureSubscription: ""
+  service: ""
+  workingDirectory: ""
+  storageAccountName: ""
+  containerName: ""
+
+steps:
+  - task: AzureCLI@2
+    displayName: "Download RSA, output, and plan from blob"
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+                KUBECONFIG_BLOB_NAME="customer/aks/tf_output/$(cluster)_kubeconfig"
+                KUBECONFIG_FILE_PATH="$(workingDirectory)/$(cluster)_kubeconfig"
+                OUTPUT_BLOB_NAME="customer/aks/tf_output/$(cluster).json"
+                OUTPUT_FILE_PATH="$(workingDirectory)/$(cluster).json"
+                PLAN_BLOB_NAME="customer/aks/tf_plan/$(cluster).tfplan"
+                PLAN_FILE_PATH="$(workingDirectory)/$(cluster).tfplan"
+
+                # Helper download function
+                download_blob () {
+                  local BLOB_NAME=$1
+                  local FILE_PATH=$2
+                  echo "Checking if the blob exists: $BLOB_NAME"
+                  BLOB_EXISTS=$(az storage blob exists --account-name "$(storageAccountName)" \
+                    --container-name "$(containerName)" \
+                    --name "$BLOB_NAME" \
+                    --auth-mode login --query exists -o tsv)
+
+                  if [ "$BLOB_EXISTS" = "true" ]; then
+                    echo "Blob exists. Downloading the file..."
+                    az storage blob download --account-name "$(storageAccountName)" \
+                      --container-name "$(containerName)" \
+                      --name "$BLOB_NAME" \
+                      --file "$FILE_PATH" \
+                      --auth-mode login
+                    echo "File downloaded successfully."
+                  else
+                    echo "Blob does not exist. Skipping download."
+                  fi
+                }
+
+                # Download kubeconfig
+                download_blob "$KUBECONFIG_BLOB_NAME" "$KUBECONFIG_FILE_PATH"
+                # Download output file
+                download_blob "$OUTPUT_BLOB_NAME" "$OUTPUT_FILE_PATH"
+                # Download plan file
+                download_blob "$PLAN_BLOB_NAME" "$PLAN_FILE_PATH"
